@@ -925,6 +925,10 @@ class InputMethodService : AndroidInputMethodService() {
 	}
 
 	private fun simulateKeyTap(code: Int, original: KeyEvent, metaState: Int) {
+		// The MP01 dot/emoji keys deliver their character here, outside the normal key path.
+		// Finish the Hangul syllable first, or commitText(".") would replace the composing
+		// syllable (가 + . -> ".") and sendKey would leave it composing before the dot.
+		hangulComposer.commit(currentInputConnection)
 		if (code == KeyEvent.KEYCODE_PICTSYMBOLS) {
 			if (!emojiMeta.skipKeyUp()) {
 				showEmojiPicker()
