@@ -15,106 +15,130 @@ class HangulComposer {
 
 	private var composing = ""
 
+	/** Commit whatever is being composed and clear the state. */
 	fun reset(ic: InputConnection?) {
 		cho = -1; jung = -1; jong = -1
 		composing = ""
 		ic?.finishComposingText()
 	}
 
+	/** Alias of [reset] that reads better at call sites. */
+	fun commit(ic: InputConnection?) = reset(ic)
+
+	/**
+	 * Drop the internal state without touching the editor. Used when the editor no longer
+	 * holds our composing text (cursor moved, field cleared by the app, ...).
+	 */
+	fun abandon() {
+		cho = -1; jung = -1; jong = -1
+		composing = ""
+	}
+
 	fun isComposing(): Boolean = cho != -1 || jung != -1 || jong != -1
 
-	fun inputLatinChar(ch: Char, ic: InputConnection?) {
-		val jamo = latinToJamo(ch) ?: run {
-			// Non-mapped key: commit current and pass through
-			commitCurrent(ic)
-			ic?.commitText(ch.toString(), 1)
-			return
-		}
+	fun composingText(): String = composing
 
-		when (jamo.type) {
-			JamoType.CHO -> handleCho(jamo, ic)
-			JamoType.JUNG -> handleJung(jamo, ic)
-			JamoType.JONG -> handleJong(jamo, ic)
+	/**
+	 * Check that the editor still has our composing text right before the cursor.
+	 * If it does not (the user moved the cursor, the app cleared the field, ...), forget the
+	 * composition so the next jamo does not resurrect or overwrite stale text.
+	 *
+	 * @param strict when false, an empty answer from the editor is trusted as "unknown"
+	 *   (some editors always return "") and the state is kept.
+	 * @return true if the state was abandoned.
+	 */
+	fun syncWithEditor(ic: InputConnection?, strict: Boolean): Boolean {
+		if (!isComposing() || ic == null) return false
+		val selected = ic.getSelectedText(0)
+		val before = ic.getTextBeforeCursor(composing.length, 0) ?: return false
+		val mismatch = before.toString() != composing
+		if ((mismatch && (strict || before.isNotEmpty())) || !selected.isNullOrEmpty()) {
+			abandon()
+			ic.finishComposingText()
+			return true
 		}
-		updateComposing(ic)
+		return false
+	}
+
+	/**
+	 * @return true if [ch] maps to a Hangul jamo on the 2-beolsik layout.
+	 */
+	fun isHangulKey(ch: Char): Boolean = latinToJamo(ch) != null
+
+	fun inputLatinChar(ch: Char, ic: InputConnection?) {
+		ic?.beginBatchEdit()
+		try {
+			val jamo = latinToJamo(ch)
+			if (jamo == null) {
+				// Non-mapped key: commit current and pass through
+				commitCurrent(ic)
+				ic?.commitText(ch.toString(), 1)
+				return
+			}
+			when (jamo.type) {
+				JamoType.CHO -> handleCho(jamo, ic)
+				JamoType.JUNG -> handleJung(jamo, ic)
+				JamoType.JONG -> handleCho(jamo, ic)
+			}
+			updateComposing(ic)
+		} finally {
+			ic?.endBatchEdit()
+		}
 	}
 
 	fun handleSpaceOrEnter(ic: InputConnection?, text: String) {
+		ic?.beginBatchEdit()
 		// Finalize current syllable before committing space/enter
-		if (isComposing()) {
-			commitCurrent(ic)
-		}
+		commitCurrent(ic)
 		ic?.commitText(text, 1)
+		ic?.endBatchEdit()
 	}
 
 	fun backspace(ic: InputConnection?): Boolean {
 		if (!isComposing()) return false
 		if (jong != -1) {
-			// Try split complex jong first
-			val split = splitComplexJong(jong)
-			if (split != null) {
-				jong = split.first
-			} else {
-				jong = -1
-			}
+			// Split a complex final first (ㄺ -> ㄹ)
+			jong = splitComplexJong(jong)?.first ?: -1
 		} else if (jung != -1) {
-			val split = splitComplexJung(jung)
-			if (split != null) {
-				jung = split.first
-			} else {
-				jung = -1
-			}
+			// Split a complex vowel first (ㅘ -> ㅗ)
+			jung = splitComplexJung(jung)?.first ?: -1
 		} else if (cho != -1) {
 			cho = -1
 		}
-		// If we've removed the last remaining jamo, explicitly clear the composing text
+		ic?.beginBatchEdit()
 		if (!isComposing()) {
+			// Removed the last jamo: clear the composing region so nothing is left behind
 			composing = ""
-			// Replace the composing region with empty to actually remove the visible jamo
 			ic?.setComposingText("", 1)
 			ic?.finishComposingText()
-			return true
+		} else {
+			updateComposing(ic)
 		}
-		updateComposing(ic)
+		ic?.endBatchEdit()
 		return true
 	}
 
+	private fun startNewSyllable(j: Jamo, ic: InputConnection?) {
+		commitCurrent(ic)
+		cho = j.choIndex; jung = -1; jong = -1
+	}
+
 	private fun handleCho(j: Jamo, ic: InputConnection?) {
-		if (cho == -1) {
-			if (jung != -1) {
-				// Isolated vowel handling
-				// Commit the isolated vowel and start a new syllable with this consonant as initial (cho).
-				commitCurrent(ic)
-				cho = j.choIndex
-			} else {
-				cho = j.choIndex
+		when {
+			// Nothing yet: start a syllable with this initial
+			cho == -1 && jung == -1 -> cho = j.choIndex
+			// Isolated vowel or isolated consonant pending: commit it and start fresh.
+			// Standard 2-beolsik does not merge ㄱ+ㄱ into ㄲ (that's what Shift is for),
+			// so "ㄱㄱ", "ㅂㅂ", "ㄷㄷ" stay as typed.
+			cho == -1 || jung == -1 -> startNewSyllable(j, ic)
+			// cho + jung: add as final if this consonant can be one (ㄸ/ㅃ/ㅉ cannot)
+			jong == -1 -> {
+				if (j.jongIndex != -1) jong = j.jongIndex else startNewSyllable(j, ic)
 			}
-			return
-		}
-		if (jung == -1) {
-			// Combine double initial (e.g., ㄱ + ㄱ => ㄲ) if possible
-			val combined = combineDoubleCho(cho, j.choIndex)
-			if (combined != -1) {
-				cho = combined
-			} else {
-				// Start new syllable
-				commitCurrent(ic)
-				cho = j.choIndex; jung = -1; jong = -1
-			}
-			return
-		}
-		// We have cho+jung (and maybe jong). Treat consonant as jong or start new syllable
-		if (jong == -1) {
-			jong = j.jongIndex
-		} else {
-			// Try compound jong
-			val compound = combineJong(jong, j.jongIndex)
-			if (compound != -1) {
-				jong = compound
-			} else {
-				// Commit current syllable and start new with this consonant as cho
-				commitCurrent(ic)
-				cho = j.choIndex; jung = -1; jong = -1
+			// cho + jung + jong: try a compound final (ㄹ+ㄱ -> ㄺ), else new syllable
+			else -> {
+				val compound = if (j.jongIndex != -1) combineJong(jong, j.jongIndex) else -1
+				if (compound != -1) jong = compound else startNewSyllable(j, ic)
 			}
 		}
 	}
@@ -123,15 +147,12 @@ class HangulComposer {
 		// Allow standalone vowels: do NOT auto-insert ㅇ when starting with a vowel
 		if (cho == -1) {
 			if (jung == -1) {
-				// Start an isolated vowel
 				jung = j.jungIndex
 			} else {
-				// We are composing an isolated vowel already; try to combine
 				val combined = combineJung(jung, j.jungIndex)
 				if (combined != -1) {
 					jung = combined
 				} else {
-					// Commit previous isolated vowel and start a new isolated vowel
 					commitCurrent(ic)
 					jung = j.jungIndex
 				}
@@ -148,36 +169,24 @@ class HangulComposer {
 			if (combined != -1) {
 				jung = combined
 			} else {
-				// Commit previous syllable and start a new isolated vowel
 				commitCurrent(ic)
-				cho = -1
 				jung = j.jungIndex
-				jong = -1
 			}
 		} else {
-			// We had final consonant; move it to initial of next syllable if possible
+			// Final consonant moves to the next syllable (각+ㅏ -> 가가, 닭+ㅏ -> 달가)
 			val split = splitComplexJong(jong)
+			val movedCho: Int
 			if (split != null) {
-				// Move second part to next syllable initial
-				val movedCho = jongToCho(split.second)
 				jong = split.first
-				commitCurrent(ic)
-				cho = movedCho
-				jung = j.jungIndex
-				jong = -1
+				movedCho = jongToCho(split.second)
 			} else {
-				val movedCho = jongToCho(jong)
+				movedCho = jongToCho(jong)
 				jong = -1
-				commitCurrent(ic)
-				cho = movedCho
-				jung = j.jungIndex
 			}
+			commitCurrent(ic)
+			cho = movedCho
+			jung = j.jungIndex
 		}
-	}
-
-	private fun handleJong(j: Jamo, ic: InputConnection?) {
-		// Treat as consonant input; route to handleCho
-		handleCho(j, ic)
 	}
 
 	private fun updateComposing(ic: InputConnection?) {
@@ -197,22 +206,14 @@ class HangulComposer {
 		ic?.commitText(text, 1)
 		cho = -1; jung = -1; jong = -1
 		composing = ""
-		ic?.finishComposingText()
 	}
 
 	private fun composeSyllable(): String {
 		return when {
-			jung == -1 -> {
-				// Isolated consonant: output compatibility Jamo for display
-				COMPAT_CHO[cho].toString()
-			}
-			cho == -1 -> {
-				// Isolated vowel
-				COMPAT_JUNG[jung].toString()
-			}
+			jung == -1 -> COMPAT_CHO[cho].toString()
+			cho == -1 -> COMPAT_JUNG[jung].toString()
 			else -> {
-				val base = 0xAC00
-				val c = base + ((cho * 21) + jung) * 28 + (jong + 1)
+				val c = 0xAC00 + ((cho * 21) + jung) * 28 + (jong + 1)
 				String(Character.toChars(c))
 			}
 		}
@@ -223,7 +224,10 @@ class HangulComposer {
 	enum class JamoType { CHO, JUNG, JONG }
 
 	private fun latinToJamo(ch: Char): Jamo? {
-		return when (ch) {
+		// Only Q/W/E/R/T/O/P have shifted forms. Any other upper-case letter (from Shift,
+		// Caps Lock or auto-capitalization) must still produce its base jamo.
+		val key = if (ch in "QWERTOP") ch else ch.lowercaseChar()
+		return when (key) {
 			// Row 1
 			'q' -> jCho(CHO_ㅂ); 'Q' -> jCho(CHO_ㅃ)
 			'w' -> jCho(CHO_ㅈ); 'W' -> jCho(CHO_ㅉ)
@@ -262,17 +266,6 @@ class HangulComposer {
 
 	private fun jCho(idx: Int) = Jamo(JamoType.CHO, choIndex = idx, jongIndex = CHO_TO_JONG[idx])
 	private fun jJung(idx: Int) = Jamo(JamoType.JUNG, jungIndex = idx)
-
-	private fun combineDoubleCho(first: Int, second: Int): Int {
-		return when {
-			first == CHO_ㄱ && second == CHO_ㄱ -> CHO_ㄲ
-			first == CHO_ㄷ && second == CHO_ㄷ -> CHO_ㄸ
-			first == CHO_ㅂ && second == CHO_ㅂ -> CHO_ㅃ
-			first == CHO_ㅅ && second == CHO_ㅅ -> CHO_ㅆ
-			first == CHO_ㅈ && second == CHO_ㅈ -> CHO_ㅉ
-			else -> -1
-		}
-	}
 
 	private fun combineJung(first: Int, second: Int): Int {
 		return when (first to second) {
@@ -426,7 +419,7 @@ class HangulComposer {
 
 		// CHO to JONG for simple consonants
 		private val CHO_TO_JONG = intArrayOf(
-			JONG_ㄱ, JONG_ㄲ, JONG_ㄴ, JONG_ㄷ, JONG_ㄷ, JONG_ㄹ, JONG_ㅁ, JONG_ㅂ, JONG_ㅂ, JONG_ㅅ, JONG_ㅆ, JONG_ㅇ, JONG_ㅈ, JONG_ㅈ, JONG_ㅊ, JONG_ㅋ, JONG_ㅌ, JONG_ㅍ, JONG_ㅎ
+			JONG_ㄱ, JONG_ㄲ, JONG_ㄴ, JONG_ㄷ, -1 /* ㄸ */, JONG_ㄹ, JONG_ㅁ, JONG_ㅂ, -1 /* ㅃ */, JONG_ㅅ, JONG_ㅆ, JONG_ㅇ, JONG_ㅈ, -1 /* ㅉ */, JONG_ㅊ, JONG_ㅋ, JONG_ㅌ, JONG_ㅍ, JONG_ㅎ
 		)
 
 		// JONG to CHO for moving finals
