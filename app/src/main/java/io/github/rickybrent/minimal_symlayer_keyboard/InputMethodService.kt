@@ -331,11 +331,13 @@ class InputMethodService : AndroidInputMethodService() {
 	}
 
 	private fun showEmojiPicker() {
+		hangulComposer.commit(currentInputConnection)
 		if (isInputViewActive.not()) requestShowSelf(SHOW_FORCED)
 		pickerManager?.show()
 	}
 
 	private fun showClipboardHistory() {
+		hangulComposer.commit(currentInputConnection)
 		if (isInputViewActive.not()) requestShowSelf(SHOW_FORCED)
 		pickerManager?.show(PickerManager.ViewType.CLIPBOARD)
 	}
@@ -376,6 +378,14 @@ class InputMethodService : AndroidInputMethodService() {
 		candidatesStart: Int,
 		candidatesEnd: Int
 	) {
+		if (hangulComposer.isComposing()) {
+			val lostComposing = candidatesStart == -1 || newSelStart != newSelEnd || newSelEnd != candidatesEnd
+			if (lostComposing) {
+				// May be a stale update from our own edits; the check reads the editor's
+				// current text, so a stale update keeps the state.
+				hangulComposer.syncWithEditor(currentInputConnection, strict = true)
+			}
+		}
 		if(!sym.get()) {
 			updateAutoCapitalization()
 		}
@@ -444,6 +454,15 @@ class InputMethodService : AndroidInputMethodService() {
 			}
 		}
 
+		if (koreanInput.isActive() && hangulComposer.isComposing()) {
+			// Make sure the editor still holds our composition (cursor moved, field cleared, ...)
+			hangulComposer.syncWithEditor(currentInputConnection, strict = false)
+		}
+		if (hangulComposer.isComposing() && !keyKeepsHangulComposition(event)) {
+			// Enter, arrows, Tab, Sym layer, Ctrl shortcuts, punctuation, ...: finish the syllable first
+			hangulComposer.commit(currentInputConnection)
+		}
+
 		if(event.isCtrlPressed) {
 			return super.onKeyDown(keyCode, event)
 		}
@@ -464,6 +483,7 @@ class InputMethodService : AndroidInputMethodService() {
 			// Prefer Korean if both toggles are enabled and both are tracking right-shift
 			if (koreanInputToggleEnabled && koreanInput.isRightShiftPressed()) {
 				koreanInput.instantToggle()
+				koreanInput.wasJustToggled() // consumed here; avoid a second toast on key up
 				// Mutual exclusivity safeguard
 				if (koreanInput.isActive() && cyrillicLayer.isActive()) {
 					cyrillicLayer.deactivate()
@@ -560,7 +580,10 @@ class InputMethodService : AndroidInputMethodService() {
 						return true
 					}
 					else -> {
-						val ch = event.getUnicodeChar(enhancedMetaState(event)).toChar()
+						// Auto-capitalization works through the caps modifier; it must not turn
+						// "r" (ㄱ) into "R" (ㄲ) or "k" (ㅏ) into a Latin "K" at sentence start.
+						val meta = enhancedMetaState(event) and KeyEvent.META_CAPS_LOCK_ON.inv()
+						val ch = event.getUnicodeChar(meta).toChar()
 						hangulComposer.inputLatinChar(ch, currentInputConnection)
 						consumeModifierNext()
 						return true
@@ -1013,7 +1036,7 @@ class InputMethodService : AndroidInputMethodService() {
 	 * Update the Shift modifier state for auto-capitalization.
 	 */
 	private fun updateAutoCapitalization() {
-		if(!autoCapitalize) {
+		if(!autoCapitalize || koreanInput.isActive()) {
 			return
 		}
 		if(currentInputEditorInfo == null || currentInputConnection == null) {
@@ -1024,6 +1047,21 @@ class InputMethodService : AndroidInputMethodService() {
 			caps.activateForNext()
 			updateStatusIconIfNeeded()
 		}
+	}
+
+	/**
+	 * Whether this key press is handled by the Hangul composer itself, so the current
+	 * composition must stay open (letters, Backspace and modifier keys).
+	 */
+	private fun keyKeepsHangulComposition(event: KeyEvent): Boolean {
+		val code = event.keyCode
+		if (KeyEvent.isModifierKey(code) || code == KeyEvent.KEYCODE_SYM
+			|| code == MP01_KEYCODE_DICTATE || code == MP01_KEYCODE_EMOJI_PICKER) return true
+		if (!koreanInput.isActive()) return false
+		if (code == KeyEvent.KEYCODE_DEL) return true
+		val isLetter = code in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z
+		return isLetter && !sym.get() && !alt.get() && !event.isCtrlPressed
+			&& !dotCtrl.get() && !emojiMeta.get()
 	}
 
 	/**
